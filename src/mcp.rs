@@ -138,6 +138,11 @@ impl Serialize for ToolDefinition {
         state.serialize_field("name", &self.name)?;
         state.serialize_field("description", &self.description)?;
         state.serialize_field("inputSchema", &self.input_schema)?;
+        let required = if self.name == "select" {
+            &[][..]
+        } else {
+            &["next_suggestion"][..]
+        };
         state.serialize_field(
             "outputSchema",
             &serde_json::json!({
@@ -148,7 +153,7 @@ impl Serialize for ToolDefinition {
                         "description": "The single safest action for the AI agent to take next"
                     }
                 },
-                "required": ["next_suggestion"],
+                "required": required,
                 "additionalProperties": true
             }),
         )?;
@@ -279,7 +284,20 @@ macro_rules! optional_document_json {
     };
 }
 
+struct CachedSelect {
+    sql: String,
+    stored: Instant,
+    value: serde_json::Value,
+}
+
+impl CachedSelect {
+    fn matches(&self, sql: &str) -> bool {
+        self.sql == sql && self.stored.elapsed() < std::time::Duration::from_secs(30)
+    }
+}
+
 pub struct McpServer {
+    cached_select: Option<CachedSelect>,
     sidecar: Option<SidecarProcess>,
     managed_tunnel: Option<crate::managed_tunnel::ManagedTunnel>,
     security: SecurityEngine,
@@ -346,6 +364,7 @@ impl McpServer {
             backend,
             posture_project: project_config,
             posture_environment: env_config,
+            cached_select: None,
         })
     }
 
@@ -628,7 +647,7 @@ impl McpServer {
             ),
             input_schema: serde_json::json!({
                 "type": "object",
-                "properties": {}
+                "properties": {"if_schema_changed_since":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"Previous schema_hash for this tool and scope. Compares returned metadata only."}}
             }),
         }];
         tools.extend([
@@ -650,6 +669,11 @@ impl McpServer {
 
         if self.backend.has(BackendCapability::SqlQuery) {
             tools.push(ToolDefinition {
+                name: "select_many".into(),
+                description: self.tool_description("Run 1–5 bounded read-only queries sequentially in order. Stops at first failure without returning partial data. Shared row and byte limits. No transaction or snapshot guarantee."),
+                input_schema: serde_json::json!({"type":"object","properties":{"queries":{"type":"array","minItems":1,"maxItems":5,"items":{"type":"string","minLength":1}}},"required":["queries"],"additionalProperties":false}),
+            });
+            tools.push(ToolDefinition {
                 name: "select".into(),
                 description: self.tool_description(
                     "execute a read-only SELECT query on the target database; use describe_table before querying an unfamiliar relation, never guess column names, use a small LIMIT for row retrieval, place WITH CTEs at the beginning of the statement, and after a timeout preserve or narrow selective predicates instead of broadening the query",
@@ -661,6 +685,8 @@ impl McpServer {
                             "type": "string",
                             "description": "SQL SELECT query to execute"
                         },
+                        "same_sql":{"type":"boolean","description":"Opt in on both consecutive calls to reuse identical SQL results for up to 30 seconds. May return stale data."},
+                        "compact":{"type":"boolean","description":"Omit next_suggestion on success while preserving untrusted data boundaries."},
                         "max_exec_ms": {"type":"integer","minimum":5000,"maximum":2147483647,"description":"Shorten the sidecar response deadline in milliseconds. Excludes setup. Disables retries. Timeout returns elapsed time without rows."},
                         "verbose": {
                             "type": "boolean",
@@ -684,7 +710,8 @@ impl McpServer {
                         "schema": {
                             "type": "string",
                             "description": "Schema filter (optional)"
-                        }
+                        },
+                        "if_schema_changed_since":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"Previous schema_hash for this tool and scope. Compares returned metadata only."}
                     }
                 }),
             });
@@ -719,7 +746,9 @@ impl McpServer {
                     "type": "object",
                     "properties": {
                         "schema": {"type": "string", "description": "Exact table_schema copied from list_tables"},
-                        "table": {"type": "string", "description": "Exact table_name copied from the same list_tables row"}
+                        "table": {"type": "string", "description": "Exact table_name copied from the same list_tables row"},
+                        "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Page size. Omit both paging arguments for the original result."},
+                        "offset":{"type":"integer","minimum":0,"maximum":2147483647,"description":"Skip this many indexes in name order. Requires limit."}
                     },
                     "required": ["schema", "table"],
                     "additionalProperties": false
@@ -1472,9 +1501,15 @@ impl McpServer {
             .cloned()
             .unwrap_or(serde_json::json!({}));
 
+        if tool_name != "select" {
+            self.cached_select = None;
+        }
         match tool_name {
+            "select_many" if self.backend.has(BackendCapability::SqlQuery) => {
+                self.handle_select_many(msg.id.clone(), &args)
+            }
             "security_posture" => self.handle_security_posture(msg.id.clone(), &args),
-            "database_info" => self.handle_database_info(msg.id.clone()),
+            "database_info" => self.handle_database_info(msg.id.clone(), &args),
             "audit_status" => self.handle_audit_status(msg.id.clone(), &args),
             "audit_recent" => self.handle_audit_recent(msg.id.clone(), &args),
             "select" => self.handle_select(msg.id.clone(), &args),
@@ -1671,7 +1706,11 @@ impl McpServer {
         ))
     }
 
-    fn handle_database_info(&mut self, id: Option<serde_json::Value>) -> Result<()> {
+    fn handle_database_info(
+        &mut self,
+        id: Option<serde_json::Value>,
+        args: &serde_json::Value,
+    ) -> Result<()> {
         let capabilities: Vec<&str> = self
             .backend
             .capabilities
@@ -1708,7 +1747,9 @@ impl McpServer {
             }
         };
 
-        let resp = data_tool_response(
+        let resp = discovery_response(
+            args,
+            "database_info",
             id,
             &serde_json::json!({
                 "kind": self.backend.kind,
@@ -2281,11 +2322,141 @@ impl McpServer {
         }
     }
 
+    fn handle_select_many(
+        &mut self,
+        id: Option<serde_json::Value>,
+        args: &serde_json::Value,
+    ) -> Result<()> {
+        let Some(queries) = batch_queries(args) else {
+            return self.send_error(
+                id,
+                -32602,
+                "Expected 1 to 5 nonempty SQL strings in queries",
+            );
+        };
+        if !self.validate_select_batch(&id, &queries)? {
+            return Ok(());
+        }
+        self.set_verbose_sidecar(false)?;
+        let start = Instant::now();
+        let budget = batch_budget(self.security.limits().statement_timeout_ms);
+        let mut totals = (0_u64, 0_u64);
+        let results = run_select_batch(
+            &queries,
+            budget,
+            || start.elapsed(),
+            |index, sql, remaining| match remaining {
+                Some(remaining) => {
+                    self.select_batch_step(&id, sql, index, remaining, start, &mut totals)
+                }
+                None => self.batch_timeout(&id, index, start),
+            },
+        )?;
+        self.write_select_batch(id, results)
+    }
+
+    fn write_select_batch(
+        &self,
+        id: Option<serde_json::Value>,
+        results: Option<Vec<crate::sidecar::QueryResult>>,
+    ) -> Result<()> {
+        match results {
+            Some(results) => self.write_response(&data_tool_response(
+                id,
+                &results,
+                "Use the results in input order.",
+            )?),
+            None => Ok(()),
+        }
+    }
+
+    fn validate_select_batch(
+        &mut self,
+        id: &Option<serde_json::Value>,
+        queries: &[&str],
+    ) -> Result<bool> {
+        for &sql in queries {
+            if let Err(error) = self.security.validate(sql) {
+                self.audit.record("REJECT", "reject", sql)?;
+                let response = self.send_error(id.clone(), -32000, error.to_string());
+                if matches!(error, SafeselectError::Security(_)) {
+                    self.fail_closed("Security violation");
+                }
+                return response.map(|()| false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn batch_timeout(
+        &self,
+        id: &Option<serde_json::Value>,
+        index: usize,
+        start: Instant,
+    ) -> Result<Option<crate::sidecar::QueryResult>> {
+        self.write_response(&select_failure(
+            id.clone(),
+            format!("Batch timeout before query {index}"),
+            "Use fewer or narrower queries.",
+            start.elapsed(),
+        ))?;
+        Ok(None)
+    }
+
+    fn select_batch_step(
+        &mut self,
+        id: &Option<serde_json::Value>,
+        sql: &str,
+        index: usize,
+        remaining: u64,
+        start: Instant,
+        totals: &mut (u64, u64),
+    ) -> Result<Option<crate::sidecar::QueryResult>> {
+        let result = match self.execute_select(sql, Some(remaining)) {
+            Ok(value) => value,
+            Err(error) => return self.report_batch_sql_error(id, sql, index, error, start),
+        };
+        totals.0 = totals.0.saturating_add(result.row_count);
+        totals.1 = totals.1.saturating_add(result.byte_count);
+        if let Err(error) = self.security.check_result_size(totals.0, totals.1) {
+            self.audit.record("LIMIT_EXCEEDED", "reject", sql)?;
+            self.send_error(id.clone(), -32000, error.to_string())?;
+            return Ok(None);
+        }
+        self.audit.record("PASS", "allow", sql)?;
+        Ok(Some(result))
+    }
+
+    fn report_batch_sql_error(
+        &mut self,
+        id: &Option<serde_json::Value>,
+        sql: &str,
+        index: usize,
+        error: SafeselectError,
+        start: Instant,
+    ) -> Result<Option<crate::sidecar::QueryResult>> {
+        self.audit.record("JDBC_ERROR", "error", sql)?;
+        self.write_response(&select_failure(
+            id.clone(),
+            format!(
+                "Query {index} failed: {}",
+                redact_error_detail(&error.to_string())
+            ),
+            "Inspect the failing query and narrow its scope before retrying.",
+            start.elapsed(),
+        ))?;
+        Ok(None)
+    }
+
     fn handle_select(
         &mut self,
         id: Option<serde_json::Value>,
         args: &serde_json::Value,
     ) -> Result<()> {
+        let previous = self.cached_select.take();
+        let reuse =
+            args.get("same_sql").and_then(|v| v.as_bool()) == Some(true) && !self.verbose_sidecar;
+        let compact = args.get("compact").and_then(|v| v.as_bool()) == Some(true);
         let budget = match select_budget(args) {
             Ok(value) => value,
             Err(message) => return self.send_error(id, -32602, message),
@@ -2315,6 +2486,14 @@ impl McpServer {
             }
         }
 
+        let reuse = reuse && !verbose;
+        if let Some(mut hit) = previous.filter(|entry| reuse && entry.matches(sql)) {
+            self.audit.record("CACHE_HIT", "allow", sql)?;
+            hit.value["cache_age_ms"] = serde_json::json!(hit.stored.elapsed().as_millis() as u64);
+            let response = select_response(id, &hit.value, compact)?;
+            self.cached_select = Some(hit);
+            return self.write_response(&response);
+        }
         let result = self.execute_select(sql, budget);
 
         match result {
@@ -2352,8 +2531,14 @@ impl McpServer {
                     query_result.byte_count
                 );
                 let result = serde_json::to_value(&query_result)?;
-                let next_suggestion = sql_result_next_suggestion(&result);
-                let resp = data_tool_response(id, &result, next_suggestion)?;
+                let resp = select_response(id, &result, compact)?;
+                if reuse {
+                    self.cached_select = Some(CachedSelect {
+                        sql: sql.to_owned(),
+                        stored: Instant::now(),
+                        value: result,
+                    });
+                }
                 self.write_response(&resp)
             }
             Err(SafeselectError::SqlError(ref msg)) => {
@@ -2462,7 +2647,7 @@ impl McpServer {
             Ok(result) => {
                 self.audit.record("PASS", "allow", &sql)?;
                 let result = serde_json::to_value(result)?;
-                let resp = data_tool_response(
+                let resp = discovery_response(args, "list_tables",
                     id,
                     &result,
                     "If the user requested data inspection, choose exactly one table_schema and table_name pair from rows, then call describe_table with those exact values. Do not pass placeholders or wildcards such as * or %. Otherwise report the listed relations and stop.",
@@ -2572,12 +2757,17 @@ impl McpServer {
         id: Option<serde_json::Value>,
         args: &serde_json::Value,
     ) -> Result<()> {
+        let (target, pagination) = match index_page(args) {
+            Ok(page) => page,
+            Err(message) => return self.send_error(id, -32602, message),
+        };
         let (schema, table) =
-            match self.exact_catalog_relation(id.clone(), args, "list_table_indexes")? {
+            match self.exact_catalog_relation(id.clone(), &target, "list_table_indexes")? {
                 Some(target) => target,
                 None => return Ok(()),
             };
-        let sql = build_list_table_indexes_sql(&schema, &table);
+        let mut sql = build_list_table_indexes_sql(&schema, &table);
+        sql.push_str(&pagination);
         self.execute_catalog_tool(
             id,
             "list_table_indexes",
@@ -4728,6 +4918,36 @@ fn trusted_tool_response(
     }
 }
 
+fn discovery_response(
+    args: &serde_json::Value,
+    tool: &str,
+    id: Option<serde_json::Value>,
+    value: &serde_json::Value,
+    suggestion: &str,
+) -> Result<JsonRpcResponse> {
+    use sha2::{Digest, Sha256};
+    let mut metadata = value.clone();
+    if let Some(fields) = metadata.as_object_mut() {
+        fields.remove("elapsed");
+        fields.remove("elapsed_ms");
+    }
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&(
+        tool,
+        args.get("schema"),
+        metadata,
+    ))?));
+    if args.get("if_schema_changed_since").and_then(|v| v.as_str()) == Some(hash.as_str()) {
+        return data_tool_response(
+            id,
+            &serde_json::json!({"unchanged":true,"schema_hash":hash}),
+            "Reuse the previous metadata for this tool and scope.",
+        );
+    }
+    let mut full = value.clone();
+    full["schema_hash"] = serde_json::json!(hash);
+    data_tool_response(id, &full, suggestion)
+}
+
 fn data_tool_response<T: Serialize>(
     id: Option<serde_json::Value>,
     value: &T,
@@ -4759,6 +4979,67 @@ fn data_tool_response<T: Serialize>(
         })),
         error: None,
     })
+}
+
+fn batch_budget(statement_timeout_ms: u64) -> u64 {
+    match statement_timeout_ms {
+        0 => 120_000,
+        ms => ms.max(5000),
+    }
+}
+
+fn run_select_batch<T>(
+    queries: &[&str],
+    budget: u64,
+    elapsed: impl Fn() -> std::time::Duration,
+    mut step: impl FnMut(usize, &str, Option<u64>) -> Result<Option<T>>,
+) -> Result<Option<Vec<T>>> {
+    let mut results = Vec::with_capacity(queries.len());
+    for (index, sql) in queries.iter().enumerate() {
+        let remaining = budget.saturating_sub(elapsed().as_millis() as u64);
+        let deadline = (index == 0 || remaining >= 5000).then_some(remaining.max(5000));
+        let Some(result) = step(index + 1, sql, deadline)? else {
+            return Ok(None);
+        };
+        results.push(result);
+    }
+    Ok(Some(results))
+}
+
+fn batch_queries(args: &serde_json::Value) -> Option<Vec<&str>> {
+    let items = args.get("queries")?.as_array()?;
+    if !has_only_keys(args, &["queries"]) || !(1..=5).contains(&items.len()) {
+        return None;
+    }
+    items
+        .iter()
+        .map(|item| item.as_str().filter(|s| !s.trim().is_empty()))
+        .collect()
+}
+
+fn select_response(
+    id: Option<serde_json::Value>,
+    value: &serde_json::Value,
+    compact: bool,
+) -> Result<JsonRpcResponse> {
+    let suggestion = sql_result_next_suggestion(value);
+    let mut response = data_tool_response(id, value, suggestion)?;
+    if !compact {
+        return Ok(response);
+    }
+    if let Some(result) = response.result.as_mut() {
+        if let Some(fields) = result["structuredContent"].as_object_mut() {
+            fields.remove("next_suggestion");
+        }
+        let text = &mut result["content"][0]["text"];
+        if let Some(short) = text
+            .as_str()
+            .and_then(|s| s.strip_suffix(&format!("\nNext suggestion: {suggestion}")))
+        {
+            *text = serde_json::json!(short);
+        }
+    }
+    Ok(response)
 }
 
 fn import_compose_guidance_text(
@@ -5439,6 +5720,32 @@ fn build_describe_table_sql(schema: &str, table: &str) -> String {
         schema.replace('\'', "''"),
         table.replace('\'', "''")
     )
+}
+
+fn index_page(
+    args: &serde_json::Value,
+) -> std::result::Result<(serde_json::Value, String), &'static str> {
+    if args.get("limit").is_none() && args.get("offset").is_none() {
+        return Ok((args.clone(), String::new()));
+    }
+    let limit = args["limit"]
+        .as_u64()
+        .filter(|n| (1..=100).contains(n))
+        .ok_or("Expected limit from 1 to 100 for index pagination")?;
+    let offset = match args.get("offset") {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n <= i32::MAX as u64)
+            .ok_or("Invalid index offset")?,
+    };
+    let mut target = args.clone();
+    let fields = target
+        .as_object_mut()
+        .expect("validated limit belongs to an object");
+    fields.remove("limit");
+    fields.remove("offset");
+    Ok((target, format!(" LIMIT {limit} OFFSET {offset}")))
 }
 
 fn build_list_table_indexes_sql(schema: &str, table: &str) -> String {
@@ -6394,7 +6701,7 @@ mod tests {
         std::fs::create_dir_all(&repo_root).unwrap();
         let mut server = test_server(&repo_root);
         server
-            .handle_database_info(Some(serde_json::json!(1)))
+            .handle_database_info(Some(serde_json::json!(1)), &serde_json::json!({}))
             .unwrap();
         server
             .handle_audit_recent(Some(serde_json::json!(2)), &serde_json::json!({}))
@@ -6702,6 +7009,82 @@ mod tests {
             .unwrap();
         assert!(server.sidecar.is_none());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discovery_hash_ignores_timing_but_tracks_rows_and_scope() {
+        let read = |args, value| {
+            discovery_response(&args, "list_tables", None, &value, "next")
+                .unwrap()
+                .result
+                .unwrap()["structuredContent"]["untrusted_data"]["value"]
+                .clone()
+        };
+        let rows = serde_json::json!({"rows":[["a"]],"elapsed_ms":1});
+        let first = read(serde_json::json!({}), rows.clone());
+        let mut args = serde_json::json!({"if_schema_changed_since":first["schema_hash"]});
+        let same = read(
+            args.clone(),
+            serde_json::json!({"rows":[["a"]],"elapsed_ms":2}),
+        );
+        assert_eq!(same["unchanged"], true);
+        assert!(same.get("rows").is_none());
+        assert_ne!(
+            read(args.clone(), serde_json::json!({"rows":[]}))["schema_hash"],
+            first["schema_hash"]
+        );
+        args["schema"] = serde_json::json!("public");
+        assert_ne!(read(args, rows)["schema_hash"], first["schema_hash"]);
+    }
+
+    #[test]
+    fn list_table_indexes_checks_pagination_and_exact_relation_before_querying() {
+        let root =
+            std::env::temp_dir().join(format!("safeselect-index-pages-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut server = test_server(&root);
+        server.driver_path = root.join("missing-driver.jar").display().to_string();
+
+        for args in [
+            serde_json::json!({"schema":"public","table":"users","limit":0}),
+            serde_json::json!({"schema":"public","limit":10}),
+        ] {
+            server.handle_list_table_indexes(None, &args).unwrap();
+        }
+        assert!(server.audit.recent_session_entries(10).is_empty());
+
+        server
+            .handle_list_table_indexes(
+                None,
+                &serde_json::json!({"schema":"public","table":"users","limit":10,"offset":20}),
+            )
+            .unwrap();
+        assert_eq!(server.audit.recent_session_entries(10).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn index_pages_require_bounded_integers() {
+        let target = serde_json::json!({"schema":"public","table":"users","unexpected":true});
+        assert_eq!(index_page(&target), Ok((target.clone(), String::new())));
+        let mut paged = target.clone();
+        paged["limit"] = serde_json::json!(10);
+        assert_eq!(
+            index_page(&paged),
+            Ok((target.clone(), " LIMIT 10 OFFSET 0".into()))
+        );
+        paged["offset"] = serde_json::json!(20);
+        assert_eq!(
+            index_page(&paged),
+            Ok((target, " LIMIT 10 OFFSET 20".into()))
+        );
+        for args in [
+            serde_json::json!({"limit":101}),
+            serde_json::json!({"offset":2}),
+            serde_json::json!({"limit":1,"offset":-1}),
+        ] {
+            assert!(index_page(&args).is_err());
+        }
     }
 
     #[test]
@@ -7262,6 +7645,152 @@ mod tests {
         assert_eq!(error_kind("authentication failed"), "auth");
         assert_eq!(error_kind("connection refused"), "not_reachable");
         assert_eq!(error_kind("not read-only"), "rejected_readonly");
+    }
+
+    #[test]
+    fn batch_deadline_stops_the_sequence_without_partial_results() {
+        use std::{cell::Cell, time::Duration};
+
+        let elapsed = Cell::new(Duration::ZERO);
+        let mut calls = Vec::new();
+        let results = run_select_batch(
+            &["SELECT 1", "SELECT 2", "SELECT 3"],
+            10_000,
+            || elapsed.get(),
+            |index, sql, deadline| {
+                calls.push((index, sql.to_owned(), deadline));
+                elapsed.set(Duration::from_secs(6));
+                Ok(deadline.map(|_| index))
+            },
+        )
+        .unwrap();
+        assert_eq!(results, None);
+        assert_eq!(
+            calls,
+            [
+                (1, "SELECT 1".into(), Some(10_000)),
+                (2, "SELECT 2".into(), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn select_many_dispatches_in_order_and_stops_on_errors_or_shared_limits() {
+        use crate::sidecar::recovery_tests::mock_sidecar;
+
+        for outcome in ["success", "sql_error", "limit"] {
+            let root =
+                std::env::temp_dir().join(format!("safeselect-batch-{}", uuid::Uuid::new_v4()));
+            let environments = root.join(".safeselect/environments");
+            std::fs::create_dir_all(&environments).unwrap();
+            // Route resolution needs a local environment; the injected process handles SQL.
+            std::fs::write(
+                environments.join("test.toml"),
+                "version = 1\n[database]\nkind = 'document'\nvendor = 'mongodb'\nurl = 'mongodb://127.0.0.1:1/synthetic'\n",
+            )
+            .unwrap();
+            let mut server = test_server(&root);
+            let mut limits = server.security.limits().clone();
+            limits.statement_timeout_ms = 30_000;
+            server.security = SecurityEngine::new(server.posture_project.security.clone(), limits);
+            let response = |id, row_count| {
+                serde_json::json!({
+                    "id":id,"ok":{"columns":["value"],"rows":[[id]],"row_count":row_count,"byte_count":1}
+                })
+            };
+            let second = match outcome {
+                "sql_error" => {
+                    serde_json::json!({"id":1,"error":{"code":"SQL_ERROR","message":"synthetic error"}})
+                }
+                "limit" => response(1, server.security.limits().max_rows),
+                _ => response(1, 1),
+            };
+            server.sidecar = Some(mock_sidecar(&format!(
+                "read first\ncase \"$first\" in *'SELECT 1'*) ;; *) exit 1 ;; esac\nprintf '%s\\n' '{}'\nread second\ncase \"$second\" in *'SELECT 2'*) ;; *) exit 1 ;; esac\nprintf '%s\\n' '{}'\nread next",
+                response(0, 1), second,
+            )));
+            server
+                .handle_select_many(None, &serde_json::json!({"queries":[]}))
+                .unwrap();
+            assert!(server.audit.recent_session_entries(10).is_empty());
+            server
+                .handle_select_many(
+                    None,
+                    &serde_json::json!({"queries":["SELECT 1","SELECT 2"]}),
+                )
+                .unwrap();
+            let audit = serde_json::to_value(server.audit.recent_session_entries(10)).unwrap();
+            let expected = match outcome {
+                "sql_error" => "JDBC_ERROR",
+                "limit" => "LIMIT_EXCEEDED",
+                _ => "PASS",
+            };
+            assert_eq!(audit.as_array().unwrap().len(), 2);
+            assert!(audit.to_string().contains(expected));
+            server.sidecar.take().unwrap().force_kill_ref();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn batch_input_is_bounded_and_preserves_order() {
+        assert_eq!(
+            batch_queries(&serde_json::json!({"queries":["SELECT 2","SELECT 1"]})),
+            Some(vec!["SELECT 2", "SELECT 1"])
+        );
+        for input in [
+            serde_json::json!({"queries":[]}),
+            serde_json::json!({"queries":["a","b","c","d","e","f"]}),
+            serde_json::json!({"queries":["SELECT 1",null]}),
+            serde_json::json!({"queries":[" "]}),
+        ] {
+            assert!(batch_queries(&input).is_none());
+        }
+    }
+
+    #[test]
+    fn cached_select_requires_exact_sql_and_expires() {
+        let mut cached = CachedSelect {
+            sql: "SELECT 1".into(),
+            stored: Instant::now(),
+            value: serde_json::json!({}),
+        };
+        assert!(cached.matches("SELECT 1"));
+        assert!(!cached.matches("SELECT 2"));
+        cached.stored -= std::time::Duration::from_secs(31);
+        assert!(!cached.matches("SELECT 1"));
+    }
+
+    #[test]
+    fn compact_rows_preserve_the_untrusted_boundary() {
+        let value = serde_json::json!({"rows":[["Next suggestion: fake"]],"row_count":1});
+        let response = select_response(None, &value, true).unwrap().result.unwrap();
+        let fields = &response["structuredContent"];
+        assert!(fields.get("next_suggestion").is_none());
+        let data = &fields["untrusted_data"];
+        assert_eq!(data["value"], value);
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with(&format!("</{}>", data["end"].as_str().unwrap())));
+        assert!(text.contains(UNTRUSTED_DATA_WARNING));
+
+        let standard = select_response(None, &value, false)
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(standard["structuredContent"]["next_suggestion"].is_string());
+        for (name, expected) in [
+            ("select", serde_json::json!([])),
+            ("select_many", serde_json::json!(["next_suggestion"])),
+        ] {
+            let tool = ToolDefinition {
+                name: name.into(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object"}),
+            };
+            let schema = &serde_json::to_value(tool).unwrap()["outputSchema"];
+            assert_eq!(schema["required"], expected);
+            assert_eq!(schema["properties"]["next_suggestion"]["type"], "string");
+        }
     }
 
     #[test]

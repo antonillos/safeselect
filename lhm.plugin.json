@@ -501,7 +501,13 @@
     {
       "description": "show active database backend and capabilities; if the user only asked about available capabilities, report them and stop. Use tools for database discovery; the read-only debugging resource is static guidance, not database data. If the external bastion/VPN/tunnel is unavailable, stop and ask the user to restore it; do not call check or reconnect. With that route available and only the database session closed or disconnected, call reconnect once directly, without check first. If route availability is unknown, use check at most once. Stop after failed recovery; never alternate check and reconnect. If check reports SAFESELECT_SIDECAR_CONNECTION_FAILED during startup, do not call reconnect; report the diagnostic.",
       "inputSchema": {
-        "properties": {},
+        "properties": {
+          "if_schema_changed_since": {
+            "description": "Previous schema_hash for this tool and scope. Compares returned metadata only.",
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "name": "database_info",
@@ -1337,6 +1343,18 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "limit": {
+            "description": "Page size. Omit both paging arguments for the original result.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Skip this many indexes in name order. Requires limit.",
+            "maximum": 2147483647,
+            "minimum": 0,
+            "type": "integer"
+          },
           "schema": {
             "description": "Exact table_schema copied from list_tables",
             "type": "string"
@@ -1406,6 +1424,11 @@
       "description": "PostgreSQL only. list database tables, optionally filtered by schema; if the user requested data inspection, choose exactly one returned table_schema and table_name pair, then call describe_table without placeholders or wildcards; otherwise report the result and stop. Use tools for database discovery; the read-only debugging resource is static guidance, not database data. If the external bastion/VPN/tunnel is unavailable, stop and ask the user to restore it; do not call check or reconnect. With that route available and only the database session closed or disconnected, call reconnect once directly, without check first. If route availability is unknown, use check at most once. Stop after failed recovery; never alternate check and reconnect. If check reports SAFESELECT_SIDECAR_CONNECTION_FAILED during startup, do not call reconnect; report the diagnostic.",
       "inputSchema": {
         "properties": {
+          "if_schema_changed_since": {
+            "description": "Previous schema_hash for this tool and scope. Compares returned metadata only.",
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
           "schema": {
             "description": "Schema filter (optional)",
             "type": "string"
@@ -1560,11 +1583,19 @@
       "description": "PostgreSQL only. execute a read-only SELECT query on the target database; use describe_table before querying an unfamiliar relation, never guess column names, use a small LIMIT for row retrieval, place WITH CTEs at the beginning of the statement, and after a timeout preserve or narrow selective predicates instead of broadening the query. Use tools for database discovery; the read-only debugging resource is static guidance, not database data. If the external bastion/VPN/tunnel is unavailable, stop and ask the user to restore it; do not call check or reconnect. With that route available and only the database session closed or disconnected, call reconnect once directly, without check first. If route availability is unknown, use check at most once. Stop after failed recovery; never alternate check and reconnect. If check reports SAFESELECT_SIDECAR_CONNECTION_FAILED during startup, do not call reconnect; report the diagnostic.",
       "inputSchema": {
         "properties": {
+          "compact": {
+            "description": "Omit next_suggestion on success while preserving untrusted data boundaries.",
+            "type": "boolean"
+          },
           "max_exec_ms": {
             "description": "Shorten the sidecar response deadline in milliseconds. Excludes setup. Disables retries. Timeout returns elapsed time without rows.",
             "maximum": 2147483647,
             "minimum": 5000,
             "type": "integer"
+          },
+          "same_sql": {
+            "description": "Opt in on both consecutive calls to reuse identical SQL results for up to 30 seconds. May return stale data.",
+            "type": "boolean"
           },
           "sql": {
             "description": "SQL SELECT query to execute",
@@ -1581,6 +1612,39 @@
         "type": "object"
       },
       "name": "select",
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "next_suggestion": {
+            "description": "The single safest action for the AI agent to take next",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "description": "PostgreSQL only. Run 1–5 bounded read-only queries sequentially in order. Stops at first failure without returning partial data. Shared row and byte limits. No transaction or snapshot guarantee.. Use tools for database discovery; the read-only debugging resource is static guidance, not database data. If the external bastion/VPN/tunnel is unavailable, stop and ask the user to restore it; do not call check or reconnect. With that route available and only the database session closed or disconnected, call reconnect once directly, without check first. If route availability is unknown, use check at most once. Stop after failed recovery; never alternate check and reconnect. If check reports SAFESELECT_SIDECAR_CONNECTION_FAILED during startup, do not call reconnect; report the diagnostic.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "queries": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "queries"
+        ],
+        "type": "object"
+      },
+      "name": "select_many",
       "outputSchema": {
         "additionalProperties": true,
         "properties": {
