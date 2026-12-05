@@ -6724,6 +6724,32 @@ mod tests {
     }
 
     #[test]
+    fn list_table_indexes_checks_pagination_and_exact_relation_before_querying() {
+        let root =
+            std::env::temp_dir().join(format!("safeselect-index-pages-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut server = test_server(&root);
+        server.driver_path = root.join("missing-driver.jar").display().to_string();
+
+        for args in [
+            serde_json::json!({"schema":"public","table":"users","limit":0}),
+            serde_json::json!({"schema":"public","limit":10}),
+        ] {
+            server.handle_list_table_indexes(None, &args).unwrap();
+        }
+        assert!(server.audit.recent_session_entries(10).is_empty());
+
+        server
+            .handle_list_table_indexes(
+                None,
+                &serde_json::json!({"schema":"public","table":"users","limit":10,"offset":20}),
+            )
+            .unwrap();
+        assert_eq!(server.audit.recent_session_entries(10).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn index_pages_require_bounded_integers() {
         let target = serde_json::json!({"schema":"public","table":"users","unexpected":true});
         assert_eq!(index_page(&target), Ok((target.clone(), String::new())));
