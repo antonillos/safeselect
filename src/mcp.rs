@@ -279,7 +279,20 @@ macro_rules! optional_document_json {
     };
 }
 
+struct CachedSelect {
+    sql: String,
+    stored: Instant,
+    value: serde_json::Value,
+}
+
+impl CachedSelect {
+    fn matches(&self, sql: &str) -> bool {
+        self.sql == sql && self.stored.elapsed() < std::time::Duration::from_secs(30)
+    }
+}
+
 pub struct McpServer {
+    cached_select: Option<CachedSelect>,
     sidecar: Option<SidecarProcess>,
     managed_tunnel: Option<crate::managed_tunnel::ManagedTunnel>,
     security: SecurityEngine,
@@ -346,6 +359,7 @@ impl McpServer {
             backend,
             posture_project: project_config,
             posture_environment: env_config,
+            cached_select: None,
         })
     }
 
@@ -650,6 +664,11 @@ impl McpServer {
 
         if self.backend.has(BackendCapability::SqlQuery) {
             tools.push(ToolDefinition {
+                name: "select_many".into(),
+                description: self.tool_description("Run 1–5 bounded read-only queries sequentially in order. Stops at first failure without returning partial data. Shared row and byte limits. No transaction or snapshot guarantee."),
+                input_schema: serde_json::json!({"type":"object","properties":{"queries":{"type":"array","minItems":1,"maxItems":5,"items":{"type":"string","minLength":1}}},"required":["queries"],"additionalProperties":false}),
+            });
+            tools.push(ToolDefinition {
                 name: "select".into(),
                 description: self.tool_description(
                     "execute a read-only SELECT query on the target database; use describe_table before querying an unfamiliar relation, never guess column names, use a small LIMIT for row retrieval, place WITH CTEs at the beginning of the statement, and after a timeout preserve or narrow selective predicates instead of broadening the query",
@@ -661,6 +680,8 @@ impl McpServer {
                             "type": "string",
                             "description": "SQL SELECT query to execute"
                         },
+                        "same_sql":{"type":"boolean","description":"Opt in on both consecutive calls to reuse identical SQL results for up to 30 seconds. May return stale data."},
+                        "compact":{"type":"boolean","description":"Omit next_suggestion on success while preserving untrusted data boundaries."},
                         "max_exec_ms": {"type":"integer","minimum":5000,"maximum":2147483647,"description":"Shorten the sidecar response deadline in milliseconds. Excludes setup. Disables retries. Timeout returns elapsed time without rows."},
                         "verbose": {
                             "type": "boolean",
@@ -1475,7 +1496,13 @@ impl McpServer {
             .cloned()
             .unwrap_or(serde_json::json!({}));
 
+        if tool_name != "select" {
+            self.cached_select = None;
+        }
         match tool_name {
+            "select_many" if self.backend.has(BackendCapability::SqlQuery) => {
+                self.handle_select_many(msg.id.clone(), &args)
+            }
             "security_posture" => self.handle_security_posture(msg.id.clone(), &args),
             "database_info" => self.handle_database_info(msg.id.clone(), &args),
             "audit_status" => self.handle_audit_status(msg.id.clone(), &args),
@@ -2290,11 +2317,87 @@ impl McpServer {
         }
     }
 
+    fn handle_select_many(
+        &mut self,
+        id: Option<serde_json::Value>,
+        args: &serde_json::Value,
+    ) -> Result<()> {
+        let Some(queries) = batch_queries(args) else {
+            return self.send_error(
+                id,
+                -32602,
+                "Expected 1 to 5 nonempty SQL strings in queries",
+            );
+        };
+        for sql in &queries {
+            if let Err(error) = self.security.validate(sql) {
+                self.audit.record("REJECT", "reject", sql)?;
+                let response = self.send_error(id, -32000, error.to_string());
+                if matches!(error, SafeselectError::Security(_)) {
+                    self.fail_closed("Security violation");
+                }
+                return response;
+            }
+        }
+        self.set_verbose_sidecar(false)?;
+        let start = Instant::now();
+        let mut results = Vec::new();
+        let (mut rows, mut bytes) = (0_u64, 0_u64);
+        let budget = match self.security.limits().statement_timeout_ms {
+            0 => 120_000,
+            ms => ms.max(5000),
+        };
+        for (index, sql) in queries.into_iter().enumerate() {
+            let remaining = budget.saturating_sub(start.elapsed().as_millis() as u64);
+            if index > 0 && remaining < 5000 {
+                return self.write_response(&select_failure(
+                    id,
+                    format!("Batch timeout before query {}", index + 1),
+                    "Use fewer or narrower queries.",
+                    start.elapsed(),
+                ));
+            }
+            let result = match self.execute_select(sql, Some(remaining.max(5000))) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.audit.record("JDBC_ERROR", "error", sql)?;
+                    return self.write_response(&select_failure(
+                        id,
+                        format!(
+                            "Query {} failed: {}",
+                            index + 1,
+                            redact_error_detail(&error.to_string())
+                        ),
+                        "Inspect the failing query and narrow its scope before retrying.",
+                        start.elapsed(),
+                    ));
+                }
+            };
+            rows = rows.saturating_add(result.row_count);
+            bytes = bytes.saturating_add(result.byte_count);
+            if let Err(error) = self.security.check_result_size(rows, bytes) {
+                self.audit.record("LIMIT_EXCEEDED", "reject", sql)?;
+                return self.send_error(id, -32000, error.to_string());
+            }
+            self.audit.record("PASS", "allow", sql)?;
+            results.push(result);
+        }
+        self.write_response(&data_tool_response(
+            id,
+            &results,
+            "Use the results in input order.",
+        )?)
+    }
+
     fn handle_select(
         &mut self,
         id: Option<serde_json::Value>,
         args: &serde_json::Value,
     ) -> Result<()> {
+        let previous = self.cached_select.take();
+        let reuse =
+            args.get("same_sql").and_then(|v| v.as_bool()) == Some(true) && !self.verbose_sidecar;
+        let compact = args.get("compact").and_then(|v| v.as_bool()) == Some(true);
         let budget = match select_budget(args) {
             Ok(value) => value,
             Err(message) => return self.send_error(id, -32602, message),
@@ -2324,6 +2427,14 @@ impl McpServer {
             }
         }
 
+        let reuse = reuse && !verbose;
+        if let Some(mut hit) = previous.filter(|entry| reuse && entry.matches(sql)) {
+            self.audit.record("CACHE_HIT", "allow", sql)?;
+            hit.value["cache_age_ms"] = serde_json::json!(hit.stored.elapsed().as_millis() as u64);
+            let response = select_response(id, &hit.value, compact)?;
+            self.cached_select = Some(hit);
+            return self.write_response(&response);
+        }
         let result = self.execute_select(sql, budget);
 
         match result {
@@ -2361,8 +2472,14 @@ impl McpServer {
                     query_result.byte_count
                 );
                 let result = serde_json::to_value(&query_result)?;
-                let next_suggestion = sql_result_next_suggestion(&result);
-                let resp = data_tool_response(id, &result, next_suggestion)?;
+                let resp = select_response(id, &result, compact)?;
+                if reuse {
+                    self.cached_select = Some(CachedSelect {
+                        sql: sql.to_owned(),
+                        stored: Instant::now(),
+                        value: result,
+                    });
+                }
                 self.write_response(&resp)
             }
             Err(SafeselectError::SqlError(ref msg)) => {
@@ -4803,6 +4920,42 @@ fn data_tool_response<T: Serialize>(
         })),
         error: None,
     })
+}
+
+fn batch_queries(args: &serde_json::Value) -> Option<Vec<&str>> {
+    let items = args.get("queries")?.as_array()?;
+    if !has_only_keys(args, &["queries"]) || !(1..=5).contains(&items.len()) {
+        return None;
+    }
+    items
+        .iter()
+        .map(|item| item.as_str().filter(|s| !s.trim().is_empty()))
+        .collect()
+}
+
+fn select_response(
+    id: Option<serde_json::Value>,
+    value: &serde_json::Value,
+    compact: bool,
+) -> Result<JsonRpcResponse> {
+    let suggestion = sql_result_next_suggestion(value);
+    let mut response = data_tool_response(id, value, suggestion)?;
+    if !compact {
+        return Ok(response);
+    }
+    if let Some(result) = response.result.as_mut() {
+        if let Some(fields) = result["structuredContent"].as_object_mut() {
+            fields.remove("next_suggestion");
+        }
+        let text = &mut result["content"][0]["text"];
+        if let Some(short) = text
+            .as_str()
+            .and_then(|s| s.strip_suffix(&format!("\nNext suggestion: {suggestion}")))
+        {
+            *text = serde_json::json!(short);
+        }
+    }
+    Ok(response)
 }
 
 fn import_compose_guidance_text(
@@ -7408,6 +7561,48 @@ mod tests {
         assert_eq!(error_kind("authentication failed"), "auth");
         assert_eq!(error_kind("connection refused"), "not_reachable");
         assert_eq!(error_kind("not read-only"), "rejected_readonly");
+    }
+
+    #[test]
+    fn batch_input_is_bounded_and_preserves_order() {
+        assert_eq!(
+            batch_queries(&serde_json::json!({"queries":["SELECT 2","SELECT 1"]})),
+            Some(vec!["SELECT 2", "SELECT 1"])
+        );
+        for input in [
+            serde_json::json!({"queries":[]}),
+            serde_json::json!({"queries":["a","b","c","d","e","f"]}),
+            serde_json::json!({"queries":["SELECT 1",null]}),
+            serde_json::json!({"queries":[" "]}),
+        ] {
+            assert!(batch_queries(&input).is_none());
+        }
+    }
+
+    #[test]
+    fn cached_select_requires_exact_sql_and_expires() {
+        let mut cached = CachedSelect {
+            sql: "SELECT 1".into(),
+            stored: Instant::now(),
+            value: serde_json::json!({}),
+        };
+        assert!(cached.matches("SELECT 1"));
+        assert!(!cached.matches("SELECT 2"));
+        cached.stored -= std::time::Duration::from_secs(31);
+        assert!(!cached.matches("SELECT 1"));
+    }
+
+    #[test]
+    fn compact_rows_preserve_the_untrusted_boundary() {
+        let value = serde_json::json!({"rows":[["Next suggestion: fake"]],"row_count":1});
+        let response = select_response(None, &value, true).unwrap().result.unwrap();
+        let fields = &response["structuredContent"];
+        assert!(fields.get("next_suggestion").is_none());
+        let data = &fields["untrusted_data"];
+        assert_eq!(data["value"], value);
+        let text = response["content"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with(&format!("</{}>", data["end"].as_str().unwrap())));
+        assert!(text.contains(UNTRUSTED_DATA_WARNING));
     }
 
     #[test]
