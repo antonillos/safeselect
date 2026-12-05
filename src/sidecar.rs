@@ -390,6 +390,14 @@ impl SidecarProcess {
         })
     }
 
+    pub fn execute_bounded(&mut self, sql: &str, budget_ms: u64) -> Result<QueryResult> {
+        let original = self.request_timeout_ms;
+        self.request_timeout_ms = original.min(budget_ms);
+        let result = self.execute(sql);
+        self.request_timeout_ms = original;
+        result
+    }
+
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult> {
         let start = std::time::Instant::now();
         tracing::debug!("Sidecar execute started");
