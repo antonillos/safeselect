@@ -2334,10 +2334,7 @@ impl McpServer {
         }
         self.set_verbose_sidecar(false)?;
         let start = Instant::now();
-        let budget = match self.security.limits().statement_timeout_ms {
-            0 => 120_000,
-            ms => ms.max(5000),
-        };
+        let budget = batch_budget(self.security.limits().statement_timeout_ms);
         let mut totals = (0_u64, 0_u64);
         let results = run_select_batch(
             &queries,
@@ -2350,6 +2347,14 @@ impl McpServer {
                 None => self.batch_timeout(&id, index, start),
             },
         )?;
+        self.write_select_batch(id, results)
+    }
+
+    fn write_select_batch(
+        &self,
+        id: Option<serde_json::Value>,
+        results: Option<Vec<crate::sidecar::QueryResult>>,
+    ) -> Result<()> {
         match results {
             Some(results) => self.write_response(&data_tool_response(
                 id,
@@ -2404,19 +2409,7 @@ impl McpServer {
     ) -> Result<Option<crate::sidecar::QueryResult>> {
         let result = match self.execute_select(sql, Some(remaining)) {
             Ok(value) => value,
-            Err(error) => {
-                self.audit.record("JDBC_ERROR", "error", sql)?;
-                self.write_response(&select_failure(
-                    id.clone(),
-                    format!(
-                        "Query {index} failed: {}",
-                        redact_error_detail(&error.to_string())
-                    ),
-                    "Inspect the failing query and narrow its scope before retrying.",
-                    start.elapsed(),
-                ))?;
-                return Ok(None);
-            }
+            Err(error) => return self.report_batch_sql_error(id, sql, index, error, start),
         };
         totals.0 = totals.0.saturating_add(result.row_count);
         totals.1 = totals.1.saturating_add(result.byte_count);
@@ -2427,6 +2420,27 @@ impl McpServer {
         }
         self.audit.record("PASS", "allow", sql)?;
         Ok(Some(result))
+    }
+
+    fn report_batch_sql_error(
+        &mut self,
+        id: &Option<serde_json::Value>,
+        sql: &str,
+        index: usize,
+        error: SafeselectError,
+        start: Instant,
+    ) -> Result<Option<crate::sidecar::QueryResult>> {
+        self.audit.record("JDBC_ERROR", "error", sql)?;
+        self.write_response(&select_failure(
+            id.clone(),
+            format!(
+                "Query {index} failed: {}",
+                redact_error_detail(&error.to_string())
+            ),
+            "Inspect the failing query and narrow its scope before retrying.",
+            start.elapsed(),
+        ))?;
+        Ok(None)
     }
 
     fn handle_select(
@@ -4960,6 +4974,13 @@ fn data_tool_response<T: Serialize>(
         })),
         error: None,
     })
+}
+
+fn batch_budget(statement_timeout_ms: u64) -> u64 {
+    match statement_timeout_ms {
+        0 => 120_000,
+        ms => ms.max(5000),
+    }
 }
 
 fn run_select_batch<T>(
