@@ -628,7 +628,7 @@ impl McpServer {
             ),
             input_schema: serde_json::json!({
                 "type": "object",
-                "properties": {}
+                "properties": {"if_schema_changed_since":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"Previous schema_hash for this tool and scope. Compares returned metadata only."}}
             }),
         }];
         tools.extend([
@@ -684,7 +684,8 @@ impl McpServer {
                         "schema": {
                             "type": "string",
                             "description": "Schema filter (optional)"
-                        }
+                        },
+                        "if_schema_changed_since":{"type":"string","pattern":"^[a-f0-9]{64}$","description":"Previous schema_hash for this tool and scope. Compares returned metadata only."}
                     }
                 }),
             });
@@ -719,7 +720,9 @@ impl McpServer {
                     "type": "object",
                     "properties": {
                         "schema": {"type": "string", "description": "Exact table_schema copied from list_tables"},
-                        "table": {"type": "string", "description": "Exact table_name copied from the same list_tables row"}
+                        "table": {"type": "string", "description": "Exact table_name copied from the same list_tables row"},
+                        "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Page size. Omit both paging arguments for the original result."},
+                        "offset":{"type":"integer","minimum":0,"maximum":2147483647,"description":"Skip this many indexes in name order. Requires limit."}
                     },
                     "required": ["schema", "table"],
                     "additionalProperties": false
@@ -1474,7 +1477,7 @@ impl McpServer {
 
         match tool_name {
             "security_posture" => self.handle_security_posture(msg.id.clone(), &args),
-            "database_info" => self.handle_database_info(msg.id.clone()),
+            "database_info" => self.handle_database_info(msg.id.clone(), &args),
             "audit_status" => self.handle_audit_status(msg.id.clone(), &args),
             "audit_recent" => self.handle_audit_recent(msg.id.clone(), &args),
             "select" => self.handle_select(msg.id.clone(), &args),
@@ -1671,7 +1674,11 @@ impl McpServer {
         ))
     }
 
-    fn handle_database_info(&mut self, id: Option<serde_json::Value>) -> Result<()> {
+    fn handle_database_info(
+        &mut self,
+        id: Option<serde_json::Value>,
+        args: &serde_json::Value,
+    ) -> Result<()> {
         let capabilities: Vec<&str> = self
             .backend
             .capabilities
@@ -1708,7 +1715,9 @@ impl McpServer {
             }
         };
 
-        let resp = data_tool_response(
+        let resp = discovery_response(
+            args,
+            "database_info",
             id,
             &serde_json::json!({
                 "kind": self.backend.kind,
@@ -2462,7 +2471,7 @@ impl McpServer {
             Ok(result) => {
                 self.audit.record("PASS", "allow", &sql)?;
                 let result = serde_json::to_value(result)?;
-                let resp = data_tool_response(
+                let resp = discovery_response(args, "list_tables",
                     id,
                     &result,
                     "If the user requested data inspection, choose exactly one table_schema and table_name pair from rows, then call describe_table with those exact values. Do not pass placeholders or wildcards such as * or %. Otherwise report the listed relations and stop.",
@@ -2572,12 +2581,17 @@ impl McpServer {
         id: Option<serde_json::Value>,
         args: &serde_json::Value,
     ) -> Result<()> {
+        let (target, pagination) = match index_page(args) {
+            Ok(page) => page,
+            Err(message) => return self.send_error(id, -32602, message),
+        };
         let (schema, table) =
-            match self.exact_catalog_relation(id.clone(), args, "list_table_indexes")? {
+            match self.exact_catalog_relation(id.clone(), &target, "list_table_indexes")? {
                 Some(target) => target,
                 None => return Ok(()),
             };
-        let sql = build_list_table_indexes_sql(&schema, &table);
+        let mut sql = build_list_table_indexes_sql(&schema, &table);
+        sql.push_str(&pagination);
         self.execute_catalog_tool(
             id,
             "list_table_indexes",
@@ -4728,6 +4742,36 @@ fn trusted_tool_response(
     }
 }
 
+fn discovery_response(
+    args: &serde_json::Value,
+    tool: &str,
+    id: Option<serde_json::Value>,
+    value: &serde_json::Value,
+    suggestion: &str,
+) -> Result<JsonRpcResponse> {
+    use sha2::{Digest, Sha256};
+    let mut metadata = value.clone();
+    if let Some(fields) = metadata.as_object_mut() {
+        fields.remove("elapsed");
+        fields.remove("elapsed_ms");
+    }
+    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&(
+        tool,
+        args.get("schema"),
+        metadata,
+    ))?));
+    if args.get("if_schema_changed_since").and_then(|v| v.as_str()) == Some(hash.as_str()) {
+        return data_tool_response(
+            id,
+            &serde_json::json!({"unchanged":true,"schema_hash":hash}),
+            "Reuse the previous metadata for this tool and scope.",
+        );
+    }
+    let mut full = value.clone();
+    full["schema_hash"] = serde_json::json!(hash);
+    data_tool_response(id, &full, suggestion)
+}
+
 fn data_tool_response<T: Serialize>(
     id: Option<serde_json::Value>,
     value: &T,
@@ -5439,6 +5483,32 @@ fn build_describe_table_sql(schema: &str, table: &str) -> String {
         schema.replace('\'', "''"),
         table.replace('\'', "''")
     )
+}
+
+fn index_page(
+    args: &serde_json::Value,
+) -> std::result::Result<(serde_json::Value, String), &'static str> {
+    if args.get("limit").is_none() && args.get("offset").is_none() {
+        return Ok((args.clone(), String::new()));
+    }
+    let limit = args["limit"]
+        .as_u64()
+        .filter(|n| (1..=100).contains(n))
+        .ok_or("Expected limit from 1 to 100 for index pagination")?;
+    let offset = match args.get("offset") {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n <= i32::MAX as u64)
+            .ok_or("Invalid index offset")?,
+    };
+    let mut target = args.clone();
+    let fields = target
+        .as_object_mut()
+        .expect("validated limit belongs to an object");
+    fields.remove("limit");
+    fields.remove("offset");
+    Ok((target, format!(" LIMIT {limit} OFFSET {offset}")))
 }
 
 fn build_list_table_indexes_sql(schema: &str, table: &str) -> String {
@@ -6394,7 +6464,7 @@ mod tests {
         std::fs::create_dir_all(&repo_root).unwrap();
         let mut server = test_server(&repo_root);
         server
-            .handle_database_info(Some(serde_json::json!(1)))
+            .handle_database_info(Some(serde_json::json!(1)), &serde_json::json!({}))
             .unwrap();
         server
             .handle_audit_recent(Some(serde_json::json!(2)), &serde_json::json!({}))
@@ -6702,6 +6772,82 @@ mod tests {
             .unwrap();
         assert!(server.sidecar.is_none());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discovery_hash_ignores_timing_but_tracks_rows_and_scope() {
+        let read = |args, value| {
+            discovery_response(&args, "list_tables", None, &value, "next")
+                .unwrap()
+                .result
+                .unwrap()["structuredContent"]["untrusted_data"]["value"]
+                .clone()
+        };
+        let rows = serde_json::json!({"rows":[["a"]],"elapsed_ms":1});
+        let first = read(serde_json::json!({}), rows.clone());
+        let mut args = serde_json::json!({"if_schema_changed_since":first["schema_hash"]});
+        let same = read(
+            args.clone(),
+            serde_json::json!({"rows":[["a"]],"elapsed_ms":2}),
+        );
+        assert_eq!(same["unchanged"], true);
+        assert!(same.get("rows").is_none());
+        assert_ne!(
+            read(args.clone(), serde_json::json!({"rows":[]}))["schema_hash"],
+            first["schema_hash"]
+        );
+        args["schema"] = serde_json::json!("public");
+        assert_ne!(read(args, rows)["schema_hash"], first["schema_hash"]);
+    }
+
+    #[test]
+    fn list_table_indexes_checks_pagination_and_exact_relation_before_querying() {
+        let root =
+            std::env::temp_dir().join(format!("safeselect-index-pages-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut server = test_server(&root);
+        server.driver_path = root.join("missing-driver.jar").display().to_string();
+
+        for args in [
+            serde_json::json!({"schema":"public","table":"users","limit":0}),
+            serde_json::json!({"schema":"public","limit":10}),
+        ] {
+            server.handle_list_table_indexes(None, &args).unwrap();
+        }
+        assert!(server.audit.recent_session_entries(10).is_empty());
+
+        server
+            .handle_list_table_indexes(
+                None,
+                &serde_json::json!({"schema":"public","table":"users","limit":10,"offset":20}),
+            )
+            .unwrap();
+        assert_eq!(server.audit.recent_session_entries(10).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn index_pages_require_bounded_integers() {
+        let target = serde_json::json!({"schema":"public","table":"users","unexpected":true});
+        assert_eq!(index_page(&target), Ok((target.clone(), String::new())));
+        let mut paged = target.clone();
+        paged["limit"] = serde_json::json!(10);
+        assert_eq!(
+            index_page(&paged),
+            Ok((target.clone(), " LIMIT 10 OFFSET 0".into()))
+        );
+        paged["offset"] = serde_json::json!(20);
+        assert_eq!(
+            index_page(&paged),
+            Ok((target, " LIMIT 10 OFFSET 20".into()))
+        );
+        for args in [
+            serde_json::json!({"limit":101}),
+            serde_json::json!({"offset":2}),
+            serde_json::json!({"limit":1,"offset":-1}),
+        ] {
+            assert!(index_page(&args).is_err());
+        }
     }
 
     #[test]
