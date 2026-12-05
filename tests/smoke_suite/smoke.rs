@@ -214,15 +214,22 @@ fn assert_mcp_sql_error_stays_alive(repo_root: &std::path::Path, config_dir: &st
             && tools_response.contains("get_table_stats")
             && tools_response.contains("get_maintenance_diagnostics")
             && !tools_response.contains("discover_document_schema")
-            && tools.iter().all(|tool| {
-                tool["outputSchema"]["required"]
-                    .as_array()
-                    .is_some_and(|required| {
-                        required.contains(&serde_json::json!("next_suggestion"))
-                    })
-            }),
+            && tools.iter().any(|tool| tool["name"] == "select"),
         "unexpected PostgreSQL tools response: {tools_response}"
     );
+    for tool in tools {
+        let name = &tool["name"];
+        let schema = &tool["outputSchema"];
+        assert_eq!(schema["properties"]["next_suggestion"]["type"], "string");
+        let required = schema["required"]
+            .as_array()
+            .expect("tool output schema should declare required fields");
+        assert_eq!(
+            required.contains(&serde_json::json!("next_suggestion")),
+            name != "select",
+            "unexpected next_suggestion requirement for {name}"
+        );
+    }
 
     for (id, relation, expected_columns) in [
         (3, "safe_table", &["id", "name", "payload"][..]),
