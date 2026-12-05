@@ -2575,24 +2575,17 @@ impl McpServer {
         id: Option<serde_json::Value>,
         args: &serde_json::Value,
     ) -> Result<()> {
-        let page = match index_page(args) {
+        let (target, pagination) = match index_page(args) {
             Ok(page) => page,
             Err(message) => return self.send_error(id, -32602, message),
         };
-        let mut target = args.clone();
-        if let Some(fields) = target.as_object_mut() {
-            fields.remove("limit");
-            fields.remove("offset");
-        }
         let (schema, table) =
             match self.exact_catalog_relation(id.clone(), &target, "list_table_indexes")? {
                 Some(target) => target,
                 None => return Ok(()),
             };
         let mut sql = build_list_table_indexes_sql(&schema, &table);
-        if let Some((limit, offset)) = page {
-            sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
-        }
+        sql.push_str(&pagination);
         self.execute_catalog_tool(
             id,
             "list_table_indexes",
@@ -5415,9 +5408,11 @@ fn build_describe_table_sql(schema: &str, table: &str) -> String {
     )
 }
 
-fn index_page(args: &serde_json::Value) -> std::result::Result<Option<(u64, u64)>, &'static str> {
+fn index_page(
+    args: &serde_json::Value,
+) -> std::result::Result<(serde_json::Value, String), &'static str> {
     if args.get("limit").is_none() && args.get("offset").is_none() {
-        return Ok(None);
+        return Ok((args.clone(), String::new()));
     }
     let limit = args["limit"]
         .as_u64()
@@ -5430,7 +5425,13 @@ fn index_page(args: &serde_json::Value) -> std::result::Result<Option<(u64, u64)
             .filter(|n| *n <= i32::MAX as u64)
             .ok_or("Invalid index offset")?,
     };
-    Ok(Some((limit, offset)))
+    let mut target = args.clone();
+    let fields = target
+        .as_object_mut()
+        .expect("validated limit belongs to an object");
+    fields.remove("limit");
+    fields.remove("offset");
+    Ok((target, format!(" LIMIT {limit} OFFSET {offset}")))
 }
 
 fn build_list_table_indexes_sql(schema: &str, table: &str) -> String {
@@ -6724,9 +6725,18 @@ mod tests {
 
     #[test]
     fn index_pages_require_bounded_integers() {
+        let target = serde_json::json!({"schema":"public","table":"users","unexpected":true});
+        assert_eq!(index_page(&target), Ok((target.clone(), String::new())));
+        let mut paged = target.clone();
+        paged["limit"] = serde_json::json!(10);
         assert_eq!(
-            index_page(&serde_json::json!({"limit":10,"offset":20})),
-            Ok(Some((10, 20)))
+            index_page(&paged),
+            Ok((target.clone(), " LIMIT 10 OFFSET 0".into()))
+        );
+        paged["offset"] = serde_json::json!(20);
+        assert_eq!(
+            index_page(&paged),
+            Ok((target, " LIMIT 10 OFFSET 20".into()))
         );
         for args in [
             serde_json::json!({"limit":101}),
