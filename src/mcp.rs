@@ -661,6 +661,7 @@ impl McpServer {
                             "type": "string",
                             "description": "SQL SELECT query to execute"
                         },
+                        "max_exec_ms": {"type":"integer","minimum":5000,"maximum":2147483647,"description":"Shorten the sidecar response deadline in milliseconds. Excludes setup. Disables retries. Timeout returns elapsed time without rows."},
                         "verbose": {
                             "type": "boolean",
                             "description": "Enable verbose sidecar logging for this execution"
@@ -2285,6 +2286,10 @@ impl McpServer {
         id: Option<serde_json::Value>,
         args: &serde_json::Value,
     ) -> Result<()> {
+        let budget = match select_budget(args) {
+            Ok(value) => value,
+            Err(message) => return self.send_error(id, -32602, message),
+        };
         let sql = match args.get("sql").and_then(|v| v.as_str()) {
             Some(s) => s,
             None => return self.send_error(id, -32602, "Missing 'sql' argument"),
@@ -2310,7 +2315,7 @@ impl McpServer {
             }
         }
 
-        let result = self.execute_with_reconnect(sql);
+        let result = self.execute_select(sql, budget);
 
         match result {
             Ok(query_result) => {
@@ -2368,7 +2373,7 @@ impl McpServer {
                 )?;
                 let (message, next_suggestion) =
                     split_error_message_and_suggestion(sql_query_error_message(msg));
-                self.write_response(&tool_error_response(id, message, &next_suggestion))
+                self.write_response(&select_failure(id, message, &next_suggestion, elapsed))
             }
             Err(e) => {
                 let elapsed = start.elapsed();
@@ -2385,10 +2390,11 @@ impl McpServer {
                         error_code: Some("EXECUTION_ERROR".into()),
                     }),
                 )?;
-                self.write_response(&tool_error_response(
+                self.write_response(&select_failure(
                     id,
                     format!("Query execution failed: {e}"),
                     "Stop and report the execution failure to the user; do not retry the same query unchanged.",
+                    elapsed,
                 ))
             }
         }
@@ -3194,6 +3200,14 @@ impl McpServer {
         &mut self,
         sql: &str,
     ) -> std::result::Result<crate::sidecar::QueryResult, crate::error::SafeselectError> {
+        self.execute_select(sql, None)
+    }
+
+    fn execute_select(
+        &mut self,
+        sql: &str,
+        budget: Option<u64>,
+    ) -> Result<crate::sidecar::QueryResult> {
         let start = std::time::Instant::now();
         tracing::debug!("execute_with_reconnect started");
 
@@ -3204,7 +3218,10 @@ impl McpServer {
         self.ensure_sidecar()?;
         tracing::debug!("Sidecar ensured ({:?})", start.elapsed());
 
-        let result = self.sidecar_mut()?.execute(sql);
+        let result = match budget {
+            Some(ms) => self.sidecar_mut()?.execute_bounded(sql, ms),
+            None => self.sidecar_mut()?.execute(sql),
+        };
         tracing::debug!("First execute attempt completed ({:?})", start.elapsed());
 
         if result.is_ok() {
@@ -3216,8 +3233,16 @@ impl McpServer {
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
-        let is_timeout = is_sidecar_timeout(&err_message);
-        let is_recoverable = is_timeout || is_recoverable_connection_error(&err_message);
+        if is_sidecar_timeout(&err_message) {
+            if let Some(mut process) = self.sidecar.take() {
+                process.force_kill_ref();
+            }
+            return result;
+        }
+        if budget.is_some() || error_kind(&err_message) == "timeout" {
+            return result;
+        }
+        let is_recoverable = is_recoverable_connection_error(&err_message);
 
         if !is_recoverable {
             tracing::warn!(
@@ -3241,8 +3266,7 @@ impl McpServer {
         );
         let tunnel_repaired = self.ensure_ssh_ready_for_query()?;
 
-        if is_timeout || tunnel_repaired {
-            // A timeout or changed tunnel endpoint requires a fresh sidecar.
+        if tunnel_repaired {
             tracing::warn!(
                 "{}: connection recovery requires restarting sidecar process ({:?})",
                 DiagnosticCode::SidecarRestartAttempt.as_str(),
@@ -4458,9 +4482,10 @@ impl McpServer {
             result: None,
             error: Some(JsonRpcError {
                 code,
-                message,
+                message: message.clone(),
                 data: Some(serde_json::json!({
                     "no_data": true,
+                    "error_kind": if code == -32602 { "invalid_arguments" } else { error_kind(&message) },
                     "next_suggestion": format!("No data was returned. Do not infer results from this failed call. {next_suggestion}")
                 })),
             }),
@@ -4768,6 +4793,57 @@ fn project_environment_names(repo_root: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+fn select_budget(args: &serde_json::Value) -> std::result::Result<Option<u64>, &'static str> {
+    args.get("max_exec_ms")
+        .map(|v| {
+            v.as_u64()
+                .filter(|n| (5000..=2147483647).contains(n))
+                .ok_or("max_exec_ms must be an integer from 5000 to 2147483647")
+        })
+        .transpose()
+}
+
+fn error_kind(detail: &str) -> &'static str {
+    let lower = detail.to_ascii_lowercase();
+    if contains_any(&lower, &["timeout", "timed out", "did not respond within"]) {
+        "timeout"
+    } else if contains_any(
+        &lower,
+        &[
+            "authentication",
+            "invalid password",
+            "28p01",
+            "access denied",
+        ],
+    ) {
+        "auth"
+    } else if contains_any(
+        &lower,
+        &["not read-only", "security violation", "read-only violation"],
+    ) {
+        "rejected_readonly"
+    } else if is_recoverable_connection_error(&lower)
+        || connection_error_suggestion(detail).is_some()
+    {
+        "not_reachable"
+    } else {
+        "execution"
+    }
+}
+
+fn select_failure(
+    id: Option<serde_json::Value>,
+    message: String,
+    suggestion: &str,
+    elapsed: std::time::Duration,
+) -> JsonRpcResponse {
+    let mut response = tool_error_response(id, message, suggestion);
+    if let Some(result) = response.result.as_mut() {
+        result["structuredContent"]["elapsed_ms"] = serde_json::json!(elapsed.as_millis() as u64);
+    }
+    response
+}
+
 fn tool_error_response(
     id: Option<serde_json::Value>,
     text: String,
@@ -4789,6 +4865,7 @@ fn tool_error_response(
             }],
             "structuredContent": {
                 "status": "error",
+                "error_kind": error_kind(&text),
                 "no_data": true,
                 "message": "SafeSelect tool execution failed.",
                 "detail": framed_detail,
@@ -7163,6 +7240,28 @@ mod tests {
         assert!(message.contains("remove aggregate expressions"));
         assert!(message.contains("group only by non-aggregate columns"));
         assert!(message.contains("omit GROUP BY"));
+    }
+
+    #[test]
+    fn bounded_select_errors_report_elapsed_without_rows() {
+        assert!(select_budget(&serde_json::json!({"max_exec_ms":4999})).is_err());
+        assert_eq!(
+            select_budget(&serde_json::json!({"max_exec_ms":5000})),
+            Ok(Some(5000))
+        );
+        let response = select_failure(
+            None,
+            "sidecar did not respond within deadline".into(),
+            "Stop",
+            std::time::Duration::from_millis(5010),
+        );
+        let data = &response.result.unwrap()["structuredContent"];
+        assert_eq!(data["elapsed_ms"], 5010);
+        assert_eq!(data["error_kind"], "timeout");
+        assert_eq!(data["no_data"], true);
+        assert_eq!(error_kind("authentication failed"), "auth");
+        assert_eq!(error_kind("connection refused"), "not_reachable");
+        assert_eq!(error_kind("not read-only"), "rejected_readonly");
     }
 
     #[test]
