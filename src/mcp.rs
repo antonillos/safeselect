@@ -6697,6 +6697,47 @@ mod tests {
     }
 
     #[test]
+    fn discovery_hash_ignores_timing_but_tracks_rows_and_scope() {
+        let read = |args, value| {
+            discovery_response(&args, "list_tables", None, &value, "next")
+                .unwrap()
+                .result
+                .unwrap()["structuredContent"]["untrusted_data"]["value"]
+                .clone()
+        };
+        let rows = serde_json::json!({"rows":[["a"]],"elapsed_ms":1});
+        let first = read(serde_json::json!({}), rows.clone());
+        let mut args = serde_json::json!({"if_schema_changed_since":first["schema_hash"]});
+        let same = read(
+            args.clone(),
+            serde_json::json!({"rows":[["a"]],"elapsed_ms":2}),
+        );
+        assert_eq!(same["unchanged"], true);
+        assert!(same.get("rows").is_none());
+        assert_ne!(
+            read(args.clone(), serde_json::json!({"rows":[]}))["schema_hash"],
+            first["schema_hash"]
+        );
+        args["schema"] = serde_json::json!("public");
+        assert_ne!(read(args, rows)["schema_hash"], first["schema_hash"]);
+    }
+
+    #[test]
+    fn index_pages_require_bounded_integers() {
+        assert_eq!(
+            index_page(&serde_json::json!({"limit":10,"offset":20})),
+            Ok(Some((10, 20)))
+        );
+        for args in [
+            serde_json::json!({"limit":101}),
+            serde_json::json!({"offset":2}),
+            serde_json::json!({"limit":1,"offset":-1}),
+        ] {
+            assert!(index_page(&args).is_err());
+        }
+    }
+
+    #[test]
     fn unknown_and_timeout_errors_never_recommend_blind_retry() {
         let unknown = error_next_suggestion("Unexpected backend response");
         let unknown_tool = error_next_suggestion("Unknown tool: does_not_exist");
@@ -7232,47 +7273,6 @@ mod tests {
         assert!(message.contains("remove aggregate expressions"));
         assert!(message.contains("group only by non-aggregate columns"));
         assert!(message.contains("omit GROUP BY"));
-    }
-
-    #[test]
-    fn discovery_hash_ignores_timing_but_tracks_rows_and_scope() {
-        let read = |args, value| {
-            discovery_response(&args, "list_tables", None, &value, "next")
-                .unwrap()
-                .result
-                .unwrap()["structuredContent"]["untrusted_data"]["value"]
-                .clone()
-        };
-        let rows = serde_json::json!({"rows":[["a"]],"elapsed_ms":1});
-        let first = read(serde_json::json!({}), rows.clone());
-        let mut args = serde_json::json!({"if_schema_changed_since":first["schema_hash"]});
-        let same = read(
-            args.clone(),
-            serde_json::json!({"rows":[["a"]],"elapsed_ms":2}),
-        );
-        assert_eq!(same["unchanged"], true);
-        assert!(same.get("rows").is_none());
-        assert_ne!(
-            read(args.clone(), serde_json::json!({"rows":[]}))["schema_hash"],
-            first["schema_hash"]
-        );
-        args["schema"] = serde_json::json!("public");
-        assert_ne!(read(args, rows)["schema_hash"], first["schema_hash"]);
-    }
-
-    #[test]
-    fn index_pages_require_bounded_integers() {
-        assert_eq!(
-            index_page(&serde_json::json!({"limit":10,"offset":20})),
-            Ok(Some((10, 20)))
-        );
-        for args in [
-            serde_json::json!({"limit":101}),
-            serde_json::json!({"offset":2}),
-            serde_json::json!({"limit":1,"offset":-1}),
-        ] {
-            assert!(index_page(&args).is_err());
-        }
     }
 
     #[test]
