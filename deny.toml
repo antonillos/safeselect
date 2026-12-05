@@ -98,6 +98,11 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+[[licenses.exceptions]]
+name = "zstd-sys"
+version = "=2.2.0"
+allow = ["BSD-2-Clause"]
+
 # Some crates don't have (easily) machine readable licensing information,
 # adding a clarification entry for it allows you to manually specify the
 # licensing information
