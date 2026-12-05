@@ -138,6 +138,11 @@ impl Serialize for ToolDefinition {
         state.serialize_field("name", &self.name)?;
         state.serialize_field("description", &self.description)?;
         state.serialize_field("inputSchema", &self.input_schema)?;
+        let required = if self.name == "select" {
+            &[][..]
+        } else {
+            &["next_suggestion"][..]
+        };
         state.serialize_field(
             "outputSchema",
             &serde_json::json!({
@@ -148,7 +153,7 @@ impl Serialize for ToolDefinition {
                         "description": "The single safest action for the AI agent to take next"
                     }
                 },
-                "required": ["next_suggestion"],
+                "required": required,
                 "additionalProperties": true
             }),
         )?;
@@ -7767,6 +7772,25 @@ mod tests {
         let text = response["content"][0]["text"].as_str().unwrap();
         assert!(text.ends_with(&format!("</{}>", data["end"].as_str().unwrap())));
         assert!(text.contains(UNTRUSTED_DATA_WARNING));
+
+        let standard = select_response(None, &value, false)
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(standard["structuredContent"]["next_suggestion"].is_string());
+        for (name, expected) in [
+            ("select", serde_json::json!([])),
+            ("select_many", serde_json::json!(["next_suggestion"])),
+        ] {
+            let tool = ToolDefinition {
+                name: name.into(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object"}),
+            };
+            let schema = &serde_json::to_value(tool).unwrap()["outputSchema"];
+            assert_eq!(schema["required"], expected);
+            assert_eq!(schema["properties"]["next_suggestion"]["type"], "string");
+        }
     }
 
     #[test]
