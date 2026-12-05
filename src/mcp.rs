@@ -2329,64 +2329,104 @@ impl McpServer {
                 "Expected 1 to 5 nonempty SQL strings in queries",
             );
         };
-        for sql in &queries {
-            if let Err(error) = self.security.validate(sql) {
-                self.audit.record("REJECT", "reject", sql)?;
-                let response = self.send_error(id, -32000, error.to_string());
-                if matches!(error, SafeselectError::Security(_)) {
-                    self.fail_closed("Security violation");
-                }
-                return response;
-            }
+        if !self.validate_select_batch(&id, &queries)? {
+            return Ok(());
         }
         self.set_verbose_sidecar(false)?;
         let start = Instant::now();
-        let mut results = Vec::new();
-        let (mut rows, mut bytes) = (0_u64, 0_u64);
         let budget = match self.security.limits().statement_timeout_ms {
             0 => 120_000,
             ms => ms.max(5000),
         };
-        for (index, sql) in queries.into_iter().enumerate() {
-            let remaining = budget.saturating_sub(start.elapsed().as_millis() as u64);
-            if index > 0 && remaining < 5000 {
-                return self.write_response(&select_failure(
-                    id,
-                    format!("Batch timeout before query {}", index + 1),
-                    "Use fewer or narrower queries.",
-                    start.elapsed(),
-                ));
-            }
-            let result = match self.execute_select(sql, Some(remaining.max(5000))) {
-                Ok(value) => value,
-                Err(error) => {
-                    self.audit.record("JDBC_ERROR", "error", sql)?;
-                    return self.write_response(&select_failure(
-                        id,
-                        format!(
-                            "Query {} failed: {}",
-                            index + 1,
-                            redact_error_detail(&error.to_string())
-                        ),
-                        "Inspect the failing query and narrow its scope before retrying.",
-                        start.elapsed(),
-                    ));
+        let mut totals = (0_u64, 0_u64);
+        let results = run_select_batch(
+            &queries,
+            budget,
+            || start.elapsed(),
+            |index, sql, remaining| match remaining {
+                Some(remaining) => {
+                    self.select_batch_step(&id, sql, index, remaining, start, &mut totals)
                 }
-            };
-            rows = rows.saturating_add(result.row_count);
-            bytes = bytes.saturating_add(result.byte_count);
-            if let Err(error) = self.security.check_result_size(rows, bytes) {
-                self.audit.record("LIMIT_EXCEEDED", "reject", sql)?;
-                return self.send_error(id, -32000, error.to_string());
-            }
-            self.audit.record("PASS", "allow", sql)?;
-            results.push(result);
+                None => self.batch_timeout(&id, index, start),
+            },
+        )?;
+        match results {
+            Some(results) => self.write_response(&data_tool_response(
+                id,
+                &results,
+                "Use the results in input order.",
+            )?),
+            None => Ok(()),
         }
-        self.write_response(&data_tool_response(
-            id,
-            &results,
-            "Use the results in input order.",
-        )?)
+    }
+
+    fn validate_select_batch(
+        &mut self,
+        id: &Option<serde_json::Value>,
+        queries: &[&str],
+    ) -> Result<bool> {
+        for &sql in queries {
+            if let Err(error) = self.security.validate(sql) {
+                self.audit.record("REJECT", "reject", sql)?;
+                let response = self.send_error(id.clone(), -32000, error.to_string());
+                if matches!(error, SafeselectError::Security(_)) {
+                    self.fail_closed("Security violation");
+                }
+                return response.map(|()| false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn batch_timeout(
+        &self,
+        id: &Option<serde_json::Value>,
+        index: usize,
+        start: Instant,
+    ) -> Result<Option<crate::sidecar::QueryResult>> {
+        self.write_response(&select_failure(
+            id.clone(),
+            format!("Batch timeout before query {index}"),
+            "Use fewer or narrower queries.",
+            start.elapsed(),
+        ))?;
+        Ok(None)
+    }
+
+    fn select_batch_step(
+        &mut self,
+        id: &Option<serde_json::Value>,
+        sql: &str,
+        index: usize,
+        remaining: u64,
+        start: Instant,
+        totals: &mut (u64, u64),
+    ) -> Result<Option<crate::sidecar::QueryResult>> {
+        let result = match self.execute_select(sql, Some(remaining)) {
+            Ok(value) => value,
+            Err(error) => {
+                self.audit.record("JDBC_ERROR", "error", sql)?;
+                self.write_response(&select_failure(
+                    id.clone(),
+                    format!(
+                        "Query {index} failed: {}",
+                        redact_error_detail(&error.to_string())
+                    ),
+                    "Inspect the failing query and narrow its scope before retrying.",
+                    start.elapsed(),
+                ))?;
+                return Ok(None);
+            }
+        };
+        totals.0 = totals.0.saturating_add(result.row_count);
+        totals.1 = totals.1.saturating_add(result.byte_count);
+        if let Err(error) = self.security.check_result_size(totals.0, totals.1) {
+            self.audit.record("LIMIT_EXCEEDED", "reject", sql)?;
+            self.send_error(id.clone(), -32000, error.to_string())?;
+            return Ok(None);
+        }
+        self.audit.record("PASS", "allow", sql)?;
+        Ok(Some(result))
     }
 
     fn handle_select(
@@ -4920,6 +4960,24 @@ fn data_tool_response<T: Serialize>(
         })),
         error: None,
     })
+}
+
+fn run_select_batch<T>(
+    queries: &[&str],
+    budget: u64,
+    elapsed: impl Fn() -> std::time::Duration,
+    mut step: impl FnMut(usize, &str, Option<u64>) -> Result<Option<T>>,
+) -> Result<Option<Vec<T>>> {
+    let mut results = Vec::with_capacity(queries.len());
+    for (index, sql) in queries.iter().enumerate() {
+        let remaining = budget.saturating_sub(elapsed().as_millis() as u64);
+        let deadline = (index == 0 || remaining >= 5000).then_some(remaining.max(5000));
+        let Some(result) = step(index + 1, sql, deadline)? else {
+            return Ok(None);
+        };
+        results.push(result);
+    }
+    Ok(Some(results))
 }
 
 fn batch_queries(args: &serde_json::Value) -> Option<Vec<&str>> {
@@ -7561,6 +7619,91 @@ mod tests {
         assert_eq!(error_kind("authentication failed"), "auth");
         assert_eq!(error_kind("connection refused"), "not_reachable");
         assert_eq!(error_kind("not read-only"), "rejected_readonly");
+    }
+
+    #[test]
+    fn batch_deadline_stops_the_sequence_without_partial_results() {
+        use std::{cell::Cell, time::Duration};
+
+        let elapsed = Cell::new(Duration::ZERO);
+        let mut calls = Vec::new();
+        let results = run_select_batch(
+            &["SELECT 1", "SELECT 2", "SELECT 3"],
+            10_000,
+            || elapsed.get(),
+            |index, sql, deadline| {
+                calls.push((index, sql.to_owned(), deadline));
+                elapsed.set(Duration::from_secs(6));
+                Ok(deadline.map(|_| index))
+            },
+        )
+        .unwrap();
+        assert_eq!(results, None);
+        assert_eq!(
+            calls,
+            [
+                (1, "SELECT 1".into(), Some(10_000)),
+                (2, "SELECT 2".into(), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn select_many_dispatches_in_order_and_stops_on_errors_or_shared_limits() {
+        use crate::sidecar::recovery_tests::mock_sidecar;
+
+        for outcome in ["success", "sql_error", "limit"] {
+            let root =
+                std::env::temp_dir().join(format!("safeselect-batch-{}", uuid::Uuid::new_v4()));
+            let environments = root.join(".safeselect/environments");
+            std::fs::create_dir_all(&environments).unwrap();
+            // Route resolution needs a local environment; the injected process handles SQL.
+            std::fs::write(
+                environments.join("test.toml"),
+                "version = 1\n[database]\nkind = 'document'\nvendor = 'mongodb'\nurl = 'mongodb://127.0.0.1:1/synthetic'\n",
+            )
+            .unwrap();
+            let mut server = test_server(&root);
+            let mut limits = server.security.limits().clone();
+            limits.statement_timeout_ms = 30_000;
+            server.security = SecurityEngine::new(server.posture_project.security.clone(), limits);
+            let response = |id, row_count| {
+                serde_json::json!({
+                    "id":id,"ok":{"columns":["value"],"rows":[[id]],"row_count":row_count,"byte_count":1}
+                })
+            };
+            let second = match outcome {
+                "sql_error" => {
+                    serde_json::json!({"id":1,"error":{"code":"SQL_ERROR","message":"synthetic error"}})
+                }
+                "limit" => response(1, server.security.limits().max_rows),
+                _ => response(1, 1),
+            };
+            server.sidecar = Some(mock_sidecar(&format!(
+                "read first\ncase \"$first\" in *'SELECT 1'*) ;; *) exit 1 ;; esac\nprintf '%s\\n' '{}'\nread second\ncase \"$second\" in *'SELECT 2'*) ;; *) exit 1 ;; esac\nprintf '%s\\n' '{}'\nread next",
+                response(0, 1), second,
+            )));
+            server
+                .handle_select_many(None, &serde_json::json!({"queries":[]}))
+                .unwrap();
+            assert!(server.audit.recent_session_entries(10).is_empty());
+            server
+                .handle_select_many(
+                    None,
+                    &serde_json::json!({"queries":["SELECT 1","SELECT 2"]}),
+                )
+                .unwrap();
+            let audit = serde_json::to_value(server.audit.recent_session_entries(10)).unwrap();
+            let expected = match outcome {
+                "sql_error" => "JDBC_ERROR",
+                "limit" => "LIMIT_EXCEEDED",
+                _ => "PASS",
+            };
+            assert_eq!(audit.as_array().unwrap().len(), 2);
+            assert!(audit.to_string().contains(expected));
+            server.sidecar.take().unwrap().force_kill_ref();
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

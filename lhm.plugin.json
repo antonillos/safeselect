@@ -1583,11 +1583,19 @@
       "description": "PostgreSQL only. execute a read-only SELECT query on the target database; use describe_table before querying an unfamiliar relation, never guess column names, use a small LIMIT for row retrieval, place WITH CTEs at the beginning of the statement, and after a timeout preserve or narrow selective predicates instead of broadening the query. Use tools for database discovery; the read-only debugging resource is static guidance, not database data. If the external bastion/VPN/tunnel is unavailable, stop and ask the user to restore it; do not call check or reconnect. With that route available and only the database session closed or disconnected, call reconnect once directly, without check first. If route availability is unknown, use check at most once. Stop after failed recovery; never alternate check and reconnect. If check reports SAFESELECT_SIDECAR_CONNECTION_FAILED during startup, do not call reconnect; report the diagnostic.",
       "inputSchema": {
         "properties": {
+          "compact": {
+            "description": "Omit next_suggestion on success while preserving untrusted data boundaries.",
+            "type": "boolean"
+          },
           "max_exec_ms": {
             "description": "Shorten the sidecar response deadline in milliseconds. Excludes setup. Disables retries. Timeout returns elapsed time without rows.",
             "maximum": 2147483647,
             "minimum": 5000,
             "type": "integer"
+          },
+          "same_sql": {
+            "description": "Opt in on both consecutive calls to reuse identical SQL results for up to 30 seconds. May return stale data.",
+            "type": "boolean"
           },
           "sql": {
             "description": "SQL SELECT query to execute",
@@ -1604,6 +1612,41 @@
         "type": "object"
       },
       "name": "select",
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "next_suggestion": {
+            "description": "The single safest action for the AI agent to take next",
+            "type": "string"
+          }
+        },
+        "required": [
+          "next_suggestion"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "PostgreSQL only. Run 1–5 bounded read-only queries sequentially in order. Stops at first failure without returning partial data. Shared row and byte limits. No transaction or snapshot guarantee.. Use tools for database discovery; the read-only debugging resource is static guidance, not database data. If the external bastion/VPN/tunnel is unavailable, stop and ask the user to restore it; do not call check or reconnect. With that route available and only the database session closed or disconnected, call reconnect once directly, without check first. If route availability is unknown, use check at most once. Stop after failed recovery; never alternate check and reconnect. If check reports SAFESELECT_SIDECAR_CONNECTION_FAILED during startup, do not call reconnect; report the diagnostic.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "queries": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "queries"
+        ],
+        "type": "object"
+      },
+      "name": "select_many",
       "outputSchema": {
         "additionalProperties": true,
         "properties": {
