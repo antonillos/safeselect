@@ -6,6 +6,8 @@
   SafeSelect
 </h1>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-antonillos-safeselect-4c99dff4/badge.svg)](https://www.tensorblock.co/mcp/servers/github-antonillos-safeselect-4c99dff4)
+
 <h3 align="center">Read-only PostgreSQL &amp; MongoDB access for coding agents.</h3>
 
 <p align="center">
